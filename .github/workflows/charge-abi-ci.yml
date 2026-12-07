@@ -1,0 +1,150 @@
+name: S25 BYI3 stock vendor ABI check
+on:
+  push:
+    branches: [dele/charge-abi-ci]
+    paths: ['.github/workflows/charge-abi-ci.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: s25-charge-abi
+  cancel-in-progress: false
+jobs:
+  baseline:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      SOURCE_REPO: https://github.com/ravindu644/-android_kernel_sm_s931b.git
+      SOURCE_REV: abd6227c8cc0f6180620272520e89f42dfdf6bc4
+      TOOLCHAIN_URL: https://github.com/ravindu644/-android_kernel_sm_s931b/releases/download/toolchain
+    steps:
+      - name: Prepare disposable Linux runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/report"
+          printf '%s\n' 'BASELINE ONLY - NO DRIVER PATCH OR FLASH' > "$GITHUB_WORKSPACE/report/status.txt"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h "$GITHUB_WORKSPACE"
+          test "$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')" -ge 26214400
+          sudo apt-get update
+          sudo apt-get install -y rsync p7zip-full bc bison flex libssl-dev libelf-dev dwarves zstd cpio lz4
+      - name: Fetch pinned Samsung source mirror (firmware provenance unconfirmed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "$GITHUB_WORKSPACE/vendor-src"
+          cd "$GITHUB_WORKSPACE/vendor-src"
+          git remote add origin "$SOURCE_REPO"
+          git fetch --depth=1 origin "$SOURCE_REV"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_REV"
+          git rev-parse HEAD | tee "$GITHUB_WORKSPACE/report/source-commit.txt"
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' kernel_platform/common/Makefile | tee "$GITHUB_WORKSPACE/report/source-version.txt"
+          git ls-files 'kernel_platform/msm-kernel/drivers/battery/common/sec_battery*' > "$GITHUB_WORKSPACE/report/source-files.txt"
+          test -f kernel_platform/msm-kernel/drivers/battery/common/sec_battery_vote.c
+      - name: Fetch and verify published compiler archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/vendor-src"
+          curl --fail --location --retry 3 "$TOOLCHAIN_URL/qcom-6.6-toolchain.tar.gz.z01" -o qcom-6.6-toolchain.tar.gz.z01
+          curl --fail --location --retry 3 "$TOOLCHAIN_URL/qcom-6.6-toolchain.tar.gz.zip" -o qcom-6.6-toolchain.tar.gz.zip
+          sha256sum -c <<'HASHES'
+          60db4294cb6eb52b110e69b17893f83a88f8ec752f790cc6c5751fe696e64a08  qcom-6.6-toolchain.tar.gz.z01
+          2afef24df6ad9affd4cb13ec1ea527552696a6e3609a2f50c7891a4b009b3dd5  qcom-6.6-toolchain.tar.gz.zip
+          HASHES
+          7z x qcom-6.6-toolchain.tar.gz.zip
+          rm qcom-6.6-toolchain.tar.gz.zip qcom-6.6-toolchain.tar.gz.z01
+          tar -xf qcom-6.6-toolchain.tar.gz
+          rm qcom-6.6-toolchain.tar.gz
+          test -d kernel_platform/prebuilts
+          chmod -R +x kernel_platform/prebuilts
+      - name: Compile unmodified reference tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/vendor-src"
+          # Use mirror's own documented pa1q / sun / perf build. Do not spoof vermagic.
+          bash -e ./build.sh 2>&1 | tee "$GITHUB_WORKSPACE/report/build.log"
+      - name: Compare stock module ABI fingerprints against installed BYI3 originals
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee "$GITHUB_WORKSPACE/report/abi-report.txt"
+          import hashlib, os, struct, sys
+          from pathlib import Path
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          dist = root / "vendor-src/out/msm-sun-sun-perf/dist"
+          expected_release = "6.6.77-android15-8-31998796-abogkiS931BXXU5BYI3-4k SMP preempt mod_unload modversions aarch64"
+          # Digests of sorted name=CRC/typeid mappings, not private module binaries.
+          empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          expected = {
+            "max77775_charger": ("14f2f9d439e075506edbf9256a4aa424d22cdd8fac89328b2e58d309111033bc", empty, "f1c122147e6d27b9d207f378e6bef732855f8fd2f7938ec48e3b6184796fd5b7"),
+            "nu2111a_charger": ("4aa58e6a1ce072fab4793b767e0e41cbd9dd432b8d8794cee5b0d905308b010f", empty, "57bbc6b97f14fbb6a5fc042194f4334c5c6020984beef633781d4cca88434295"),
+            "sb_core": ("f6f179981acc38f5987c8899387f54fc096acc2d7d05d839215869e49c744074", "adc2f646203d688c3ca83d4cbc7e7a45718a490d9385e1901739c61aa1f769bd", "e3228639fafa825680fdebecdf89d07f61eb597a97a339929840483425e12aad"),
+            "sec_battery": ("48229fbbc441a56f1b15f82ad8e9f6cbf819ddcf68a0e0e9dc35b8d44de0f358", "d533610bcd9343d402c7006f806c6e2742aadf98f0d64e3a1afcc559c1497ece", "21a989a8345dfa29c2bea3fee85941180593d87f16420549f25c8bb006c51cc0"),
+            "sec_direct_charger": ("7fe952e1db17ee83fb909a049abb7aff322f988f17b4ea28d2d763a67e77f716", "358702a10a4aabed59ec39e3694617f682660631959baabc14886989a4150ff4", "23a8824ffbcddb1f287f9e3aaca62f4418a7f8a67e6c54d76af55cfe4db61a43")
+          }
+          def digest(d):
+              return hashlib.sha256("".join(f"{n}={d[n]:08x}\n" for n in sorted(d)).encode()).hexdigest()
+          def inspect(p):
+              b = p.read_bytes()
+              if b[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH",b,16)!=(1,183):
+                  raise ValueError("not ARM64 relocatable ELF")
+              off=struct.unpack_from("<Q",b,40)[0]
+              ent,num,si=struct.unpack_from("<HHH",b,58)
+              if ent!=64 or not 0<si<num or off+ent*num>len(b): raise ValueError("bad sections")
+              sh=[struct.unpack_from("<IIQQQQIIQQ",b,off+i*ent) for i in range(num)]
+              def data(i):
+                  o,l=sh[i][4:6]
+                  if o+l>len(b): raise ValueError("bad section data")
+                  return b[o:o+l]
+              def cstr(d,n): return d[n:d.index(b"\0",n)].decode()
+              sn={cstr(data(si),s[0]):i for i,s in enumerate(sh)}
+              mod=dict(x.decode().split("=",1) for x in data(sn[".modinfo"]).split(b"\0") if b"=" in x)
+              v=data(sn["__versions"]); imports={}; exports={}; cfi={}
+              if not v or len(v)%64: raise ValueError("bad version records")
+              for i in range(0,len(v),64):
+                  imports[cstr(v[i+8:i+64],0)]=struct.unpack_from("<Q",v,i)[0]
+              s=sh[sn[".symtab"]]; st=data(sn[".symtab"]); strings=data(s[6])
+              if s[9]!=24 or len(st)%24: raise ValueError("bad symbol table")
+              for i in range(0,len(st),24):
+                  n,info,other,idx,val,size=struct.unpack_from("<IBBHQQ",st,i)
+                  n=cstr(strings,n)
+                  if n.startswith("__crc_"):
+                      if idx==0xfff1: crc=val
+                      else:
+                          if idx>=num or not cstr(data(si),sh[idx][0]).startswith("__kcrctab"):
+                              raise ValueError("unknown CRC layout")
+                          crc=struct.unpack_from("<I",data(idx),val)[0]
+                      exports[n[6:]]=crc
+                  if n.startswith("__kcfi_typeid_") and idx==0xfff1: cfi[n[14:]]=val
+              return mod, tuple(digest(d) for d in (imports,exports,cfi)), ".BTF" in sn, b.endswith(b"~Module signature appended~\n")
+          failed=False
+          for name, fingerprints in expected.items():
+              files=[p for p in dist.rglob("*.ko") if p.stem.replace("-","_")==name]
+              if len(files)!=1:
+                  print(f"{name}: BLOCKED - expected one dist module, found {len(files)}")
+                  failed=True; continue
+              try:
+                  mod,dig,btf,signed=inspect(files[0])
+                  checks={"name":mod.get("name")==name,"vermagic":mod.get("vermagic")==expected_release,"imports":dig[0]==fingerprints[0],"exports":dig[1]==fingerprints[1],"KCFI":dig[2]==fingerprints[2],"BTF":btf,"signature_presence":not signed}
+                  print(name, "PASS" if all(checks.values()) else "BLOCKED", checks)
+                  print("  actual vermagic:",mod.get("vermagic"))
+                  print("  actual fingerprints:",dig)
+                  failed |= not all(checks.values())
+              except Exception as e:
+                  print(name,"BLOCKED:",e); failed=True
+          print("OFFLINE BASELINE MATCH ONLY; NOT RUNTIME OR SAFETY CERTIFICATION" if not failed else "STOP: BASELINE NOT VERIFIED. NO BACKEND BUILD.")
+          (root/"report/status.txt").write_text("BASELINE SCREEN PASS - NO FLASH\n" if not failed else "BASELINE SCREEN BLOCKED - NO FLASH\n")
+          sys.exit(int(failed))
+          PY
+      - name: Preserve build logs (no flashable binaries)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s25-byi3-baseline-report
+          path: report/
+          retention-days: 7
+          if-no-files-found: warn
