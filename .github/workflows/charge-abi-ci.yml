@@ -60,13 +60,63 @@ jobs:
           rm qcom-6.6-toolchain.tar.gz
           test -d kernel_platform/prebuilts
           chmod -R +x kernel_platform/prebuilts
-      - name: Compile unmodified reference tree
+      - name: Prepare 4K reference build (CI-only corrections)
         shell: bash
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/vendor-src"
-          # Use mirror's own documented pa1q / sun / perf build. Do not spoof vermagic.
+          mkdir -p out/target/product/pa1q out/msm-sun-sun-perf
+          python3 - <<'PY' | tee "$GITHUB_WORKSPACE/report/ci-corrections.txt"
+          from pathlib import Path
+          # Remove only the pinned mirror's non-stock localversion fragment.
+          # Let the source build determine the real kernel release; no spoofing.
+          seen = set()
+          for name in ("custom_defconfigs/custom.config", "kernel_platform/common/custom.config", "kernel_platform/msm-kernel/custom.config"):
+              p = Path(name).resolve(strict=True)
+              if p in seen:
+                  continue
+              seen.add(p)
+              old = p.read_text()
+              line = 'CONFIG_LOCALVERSION="-maxim"'
+              if old.splitlines().count(line) != 1:
+                  raise SystemExit(f"Unexpected localversion fragment: {p}")
+              p.write_text(old.replace(line, "# Non-stock mirror localversion override omitted for reference CI", 1))
+              print("Removed only -maxim override:", name)
+          seen = set()
+          for name in ("kernel_platform/build_with_bazel.py", "kernel_platform/msm-kernel/build_with_bazel.py"):
+              p = Path(name).resolve(strict=True)
+              if p in seen:
+                  continue
+              seen.add(p)
+              src = p.read_text()
+              anchor = "            for label in label_list:\n"
+              if src.count(anchor) != 1:
+                  raise SystemExit(f"Unexpected target selection logic: {p}")
+              insert = (
+                  '            if (t, v) == ("sun", "perf"):\n'
+                  '                allowed = {"//msm-kernel:sun_perf_dist", "//msm-kernel:sun_perf_dtc_dist"}\n'
+                  '                label_list = [label for label in label_list if label in allowed]\n'
+                  '                if set(label_list) != allowed:\n'
+                  '                    raise RuntimeError("Missing expected 4K targets: " + repr(label_list))\n'
+                  '                logging.info("PA1Q 4K-only allowlist: %s", label_list)\n\n'
+              )
+              src = src.replace(anchor, insert + anchor, 1)
+              cleanup = "        finally:\n            if self.gki_headers:\n"
+              if src.count(cleanup) != 1:
+                  raise SystemExit(f"Unexpected header restoration logic: {p}")
+              src = src.replace(cleanup, "        finally:\n            if self.gki_headers and os.path.getsize(os.path.join(self.workspace, 'msm-kernel/files_gki_aarch64.txt')):\n", 1)
+              compile(src, str(p), "exec")
+              p.write_text(src)
+              print("Restricted sun/perf to 4K and guarded empty header pathspec:", name)
+          PY
+          git diff -- custom_defconfigs/custom.config kernel_platform/common/custom.config kernel_platform/msm-kernel/custom.config kernel_platform/build_with_bazel.py kernel_platform/msm-kernel/build_with_bazel.py > "$GITHUB_WORKSPACE/report/ci-corrections.diff"
+      - name: Compile 4K reference tree (no driver changes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/vendor-src"
           bash -e ./build.sh 2>&1 | tee "$GITHUB_WORKSPACE/report/build.log"
+          test -s out/msm-sun-sun-perf/dist/Image
       - name: Compare stock module ABI fingerprints against installed BYI3 originals
         shell: bash
         run: |
