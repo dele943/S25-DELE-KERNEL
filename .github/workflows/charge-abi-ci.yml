@@ -112,9 +112,17 @@ jobs:
           git diff -- custom_defconfigs/custom.config kernel_platform/common/custom.config kernel_platform/msm-kernel/custom.config kernel_platform/build_with_bazel.py kernel_platform/msm-kernel/build_with_bazel.py > "$GITHUB_WORKSPACE/report/ci-corrections.diff"
       - name: Compile 4K reference tree (no driver changes)
         shell: bash
+        env:
+          # Reconstructed from stock BYI3 module release, not independent source provenance.
+          CL_SYNC: '31998796'
+          BUILD_NUMBER: 'S931BXXU5BYI3'
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/vendor-src"
+          {
+            printf '%s\n' 'Build metadata reconstructed from original BYI3 module release; source provenance remains unconfirmed.'
+            printf 'CL_SYNC=%s\nBUILD_NUMBER=%s\n' "$CL_SYNC" "$BUILD_NUMBER"
+          } | tee "$GITHUB_WORKSPACE/report/build-metadata.txt"
           bash -e ./build.sh 2>&1 | tee "$GITHUB_WORKSPACE/report/build.log"
           test -s out/msm-sun-sun-perf/dist/Image
       - name: Compare stock module ABI fingerprints against installed BYI3 originals
