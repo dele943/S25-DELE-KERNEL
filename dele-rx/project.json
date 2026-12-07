@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "project": "DELE RX Kernel Studio",
+  "device": {
+    "model": "SM-S931B",
+    "board": "PA1Q",
+    "firmware": "S931BXXU5BYI3",
+    "baseline": "DELE RX B05",
+    "kernel": "6.6.98"
+  },
+  "scope": "Unified development manifest; not an installable app, kernel, or hardware configuration.",
+  "ui": {
+    "theme": "AMOLED",
+    "language": "en",
+    "system_profiles": [
+      "Stock",
+      "Endurance",
+      "Balanced",
+      "Dynamic",
+      "Performance",
+      "Gaming",
+      "Telemetry"
+    ],
+    "profile_default": "Stock",
+    "charge_profile_independent": true,
+    "sections": [
+      "Dashboard",
+      "Performance",
+      "Deep Sleep",
+      "Memory",
+      "Storage",
+      "Thermal",
+      "Charge Control",
+      "Telemetry",
+      "Self-Tuning",
+      "Diagnostics",
+      "Restore Stock"
+    ]
+  },
+  "modules": [
+    {
+      "id": "charge",
+      "name": "RX Charge Engine",
+      "release": "B09",
+      "status": "host_policy_prototype",
+      "source": "../charge-icl/policy_model.c",
+      "priority": 1,
+      "notes": "Standalone ICL work comes first; later integrated release retains the same backend."
+    },
+    {
+      "id": "scheduler",
+      "name": "RX Adaptive Scheduler",
+      "release": "B06",
+      "status": "planned",
+      "notes": "Use supported UCLAMP and schedutil controls; retain factory frequency bounds."
+    },
+    {
+      "id": "deepsleep",
+      "name": "RX DeepSleep Engine",
+      "release": "B06",
+      "status": "planned",
+      "notes": "Measure wakeups and suspend residency; preserve calls, alarms and notifications."
+    },
+    {
+      "id": "memory",
+      "name": "RX Smart Memory",
+      "release": "B07",
+      "status": "planned",
+      "notes": "PSI-guided memory behavior using MGLRU and ZRAM where supported."
+    },
+    {
+      "id": "storage",
+      "name": "RX Storage Accelerator",
+      "release": "B07",
+      "status": "planned",
+      "notes": "Measure UFS latency; no durability or filesystem integrity relaxations."
+    },
+    {
+      "id": "gaming",
+      "name": "RX Gaming Engine",
+      "release": "B08",
+      "status": "planned",
+      "notes": "Frame pacing and CPU/GPU coordination, with optional activation."
+    },
+    {
+      "id": "thermal",
+      "name": "RX Predictive Thermal",
+      "release": "B08",
+      "status": "planned",
+      "notes": "Preemptively reduce load; retain every factory thermal limit."
+    },
+    {
+      "id": "telemetry",
+      "name": "RX Telemetry Mode",
+      "release": "B09",
+      "status": "planned",
+      "notes": "Prioritize Race X/GNSS processing without modifying receiver output rate."
+    },
+    {
+      "id": "self_tuning",
+      "name": "RX Self-Tuning Engine",
+      "release": "B10",
+      "status": "planned",
+      "notes": "Benchmark validated parameters within approved bounds, compare to baseline, and rollback on regressions."
+    }
+  ],
+  "charge_profiles": [
+    {
+      "name": "Stock",
+      "cap_ma": null
+    },
+    {
+      "name": "USB 3.0",
+      "cap_ma": 900
+    },
+    {
+      "name": "Eco",
+      "cap_ma": 1000
+    },
+    {
+      "name": "Gentle",
+      "cap_ma": 1200
+    },
+    {
+      "name": "Balanced",
+      "cap_ma": 1500
+    },
+    {
+      "name": "Daily",
+      "cap_ma": 1800
+    },
+    {
+      "name": "Quick",
+      "cap_ma": 2000
+    },
+    {
+      "name": "High",
+      "cap_ma": 2500
+    }
+  ],
+  "charge_constraints": {
+    "initial_scope": "verified conventional 5 V wired charging only",
+    "cap_not_target": true,
+    "retain_factory_limits": true,
+    "pps_status": "unsupported until separately validated",
+    "actual_current_readback_required": true
+  },
+  "release_gates": [
+    "Read-only hardware capability audit",
+    "Host tests",
+    "CI compilation",
+    "ABI verification for affected modules",
+    "Device tests and regression benchmarks",
+    "Rollback verification",
+    "Explicit release review"
+  ],
+  "policy": {
+    "factory_thermal_protection": true,
+    "charging_protection": true,
+    "no_forced_module_loading": true,
+    "no_automatic_flash": true,
+    "unavailable_features_disabled": true,
+    "unknown_state": "no custom hardware writes",
+    "profile_switch": "transactional and reversible; restore factory behavior on failure"
+  },
+  "migration": {
+    "current_charge_source": "../charge-icl/policy_model.c",
+    "note": "Existing prototype and workflow deliberately retained in place; move only with coordinated CI path update."
+  }
+}
