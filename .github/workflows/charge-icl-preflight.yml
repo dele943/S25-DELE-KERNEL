@@ -1,0 +1,54 @@
+name: DELE RX ICL policy preflight
+on:
+  push:
+    branches: [dele/charge-icl-preflight]
+    paths: ['charge-icl/**', '.github/workflows/charge-icl-preflight.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and execute cap-only policy tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all charge-icl/policy_model.c -o /tmp/rx-icl-test
+          /tmp/rx-icl-test | tee report/policy-test.txt
+      - name: Audit pinned Samsung voting and current paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee report/source-audit.txt
+          import hashlib
+          import urllib.request
+          rev = "abd6227c8cc0f6180620272520e89f42dfdf6bc4"
+          root = "https://raw.githubusercontent.com/ravindu644/-android_kernel_sm_s931b/" + rev + "/kernel_platform/msm-kernel/drivers/battery/common/"
+          required = {
+              "sec_battery_vote.c": ["static int select_min(", "pri < voter[i].pri", "pri > voter[i].pri", "vote->init_val", "vote->force_set"],
+              "sec_battery.c": ['sec_vote_init("ICL", SEC_VOTE_MIN', "int set_input_current(void *data, int v)", "POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT", "VOTER_USB_100MA"],
+              "sec_direct_charger.c": ["static int sec_direct_chg_set_input_current(", "charger->dc_input_current", "POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT"],
+          }
+          for name, anchors in required.items():
+              with urllib.request.urlopen(root + name, timeout=45) as response:
+                  raw = response.read()
+              body = raw.decode()
+              missing = [anchor for anchor in anchors if anchor not in body]
+              if missing:
+                  raise SystemExit(f"{name}: missing source anchors {missing!r}")
+              print(f"{name}: PASS; sha256={hashlib.sha256(raw).hexdigest()}")
+          print("Pinned source anchors verified, not proof of source provenance or device safety.")
+          print("5 V conventional wired path only: integration, runtime readback, cable transition, and independent PPS path remain unverified.")
+          PY
+      - name: Preserve reports only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rx-icl-policy-preflight
+          path: report/
+          retention-days: 7
+          if-no-files-found: warn
