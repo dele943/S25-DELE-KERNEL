@@ -255,7 +255,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/vendor-src/out/msm-sun-sun-perf/dist"
-          mapfile -t modules < <(find . -type f -name sec_battery.ko)
+          mapfile -t modules < <(find . -type f \( -name sec_battery.ko -o -name sec-battery.ko \))
           test "${#modules[@]}" -eq 1
           sha256sum Image "${modules[0]}" > "$GITHUB_WORKSPACE/report/reconstructed-reference-sha256.txt"
       - name: Apply reviewed-scope 5 V and 9 V TA candidate source (no PD/PPS)
@@ -396,7 +396,7 @@ jobs:
           grep -Fx 'Reference=147 Candidate=147' report/sec_battery-import-delta.txt
           grep -Fx 'Added=0 Removed=0 ChangedCRC=0' report/sec_battery-import-delta.txt
           DIST="$GITHUB_WORKSPACE/vendor-src/out/msm-sun-sun-perf/dist"
-          mapfile -t modules < <(find "$DIST" -type f -name sec_battery.ko)
+          mapfile -t modules < <(find "$DIST" -type f \( -name sec_battery.ko -o -name sec-battery.ko \))
           test "${#modules[@]}" -eq 1
           test -s "$DIST/Image"
           test -s "${modules[0]}"
