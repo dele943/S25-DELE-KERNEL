@@ -1,0 +1,440 @@
+name: DELE RX B06.0 ABI 4 candidate archive (NO FLASH)
+on:
+  push:
+    branches: [dele/b06-abi4-candidate-package]
+    paths: ['.github/workflows/b06-abi4-candidate-package.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: s25-b06-abi4-candidate-package
+  cancel-in-progress: false
+jobs:
+  candidate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    env:
+      SOURCE_REPO: https://github.com/ravindu644/-android_kernel_sm_s931b.git
+      SOURCE_REV: abd6227c8cc0f6180620272520e89f42dfdf6bc4
+      TOOLCHAIN_URL: https://github.com/ravindu644/-android_kernel_sm_s931b/releases/download/toolchain
+    steps:
+      - name: Checkout only candidate source
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: charge-icl-abi2
+          persist-credentials: false
+      - name: Prepare disposable Linux runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/report"
+          printf '%s\n' 'CANDIDATE SOURCE ONLY - NO FLASH' > "$GITHUB_WORKSPACE/report/status.txt"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h "$GITHUB_WORKSPACE"
+          test "$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')" -ge 26214400
+          sudo apt-get update
+          sudo apt-get install -y rsync p7zip-full bc bison flex libssl-dev libelf-dev dwarves zstd cpio lz4
+      - name: Verify source archive and compile userspace-only tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          printf '%s\n' '559614491bede4ded632656d7773da04e3bbfe542bd1948f6a1cbdd4997c1579  charge-icl-abi2/source.zip' | sha256sum -c
+          mkdir -p /tmp/rx-icl-src
+          unzip -q charge-icl-abi2/source.zip -d /tmp/rx-icl-src
+          cd /tmp/rx-icl-src
+          python3 "$GITHUB_WORKSPACE/charge-icl-abi2/abi4_fix_parser.py" /tmp/rx-icl-src | tee "$GITHUB_WORKSPACE/report/abi4-overlay.txt"
+          cc -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all -I /tmp/rx-icl-src "$GITHUB_WORKSPACE/charge-icl-abi2/test_parse_cap.c" -o /tmp/rx-parser
+          /tmp/rx-parser | tee "$GITHUB_WORKSPACE/report/parser-tests.txt"
+          cc -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all test_policy.c -o /tmp/rx-policy
+          /tmp/rx-policy | tee "$GITHUB_WORKSPACE/report/policy-tests.txt"
+          cc -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all test_vote_mock.c -o /tmp/rx-vote
+          /tmp/rx-vote | tee "$GITHUB_WORKSPACE/report/vote-mock-tests.txt"
+      - name: Fetch pinned Samsung source mirror (firmware provenance unconfirmed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "$GITHUB_WORKSPACE/vendor-src"
+          cd "$GITHUB_WORKSPACE/vendor-src"
+          git remote add origin "$SOURCE_REPO"
+          git fetch --depth=1 origin "$SOURCE_REV"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_REV"
+          git rev-parse HEAD | tee "$GITHUB_WORKSPACE/report/source-commit.txt"
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' kernel_platform/common/Makefile | tee "$GITHUB_WORKSPACE/report/source-version.txt"
+          git ls-files 'kernel_platform/msm-kernel/drivers/battery/common/sec_battery*' > "$GITHUB_WORKSPACE/report/source-files.txt"
+          test -f kernel_platform/msm-kernel/drivers/battery/common/sec_battery_vote.c
+      - name: Fetch and verify published compiler archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/vendor-src"
+          curl --fail --location --retry 3 "$TOOLCHAIN_URL/qcom-6.6-toolchain.tar.gz.z01" -o qcom-6.6-toolchain.tar.gz.z01
+          curl --fail --location --retry 3 "$TOOLCHAIN_URL/qcom-6.6-toolchain.tar.gz.zip" -o qcom-6.6-toolchain.tar.gz.zip
+          sha256sum -c <<'HASHES'
+          60db4294cb6eb52b110e69b17893f83a88f8ec752f790cc6c5751fe696e64a08  qcom-6.6-toolchain.tar.gz.z01
+          2afef24df6ad9affd4cb13ec1ea527552696a6e3609a2f50c7891a4b009b3dd5  qcom-6.6-toolchain.tar.gz.zip
+          HASHES
+          7z x qcom-6.6-toolchain.tar.gz.zip
+          rm qcom-6.6-toolchain.tar.gz.zip qcom-6.6-toolchain.tar.gz.z01
+          tar -xf qcom-6.6-toolchain.tar.gz
+          rm qcom-6.6-toolchain.tar.gz
+          test -d kernel_platform/prebuilts
+          chmod -R +x kernel_platform/prebuilts
+      - name: Prepare 4K reference build (CI-only corrections)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/vendor-src"
+          mkdir -p out/target/product/pa1q out/msm-sun-sun-perf
+          python3 - <<'PY' | tee "$GITHUB_WORKSPACE/report/ci-corrections.txt"
+          from pathlib import Path
+          # Remove only the pinned mirror's non-stock localversion fragment.
+          # Let the source build determine the real kernel release; no spoofing.
+          seen = set()
+          for name in ("custom_defconfigs/custom.config", "kernel_platform/common/custom.config", "kernel_platform/msm-kernel/custom.config"):
+              p = Path(name).resolve(strict=True)
+              if p in seen:
+                  continue
+              seen.add(p)
+              old = p.read_text()
+              line = 'CONFIG_LOCALVERSION="-maxim"'
+              if old.splitlines().count(line) != 1:
+                  raise SystemExit(f"Unexpected localversion fragment: {p}")
+              p.write_text(old.replace(line, "# Non-stock mirror localversion override omitted for reference CI", 1))
+              print("Removed only -maxim override:", name)
+          seen = set()
+          for name in ("kernel_platform/build_with_bazel.py", "kernel_platform/msm-kernel/build_with_bazel.py"):
+              p = Path(name).resolve(strict=True)
+              if p in seen:
+                  continue
+              seen.add(p)
+              src = p.read_text()
+              anchor = "            for label in label_list:\n"
+              if src.count(anchor) != 1:
+                  raise SystemExit(f"Unexpected target selection logic: {p}")
+              insert = (
+                  '            if (t, v) == ("sun", "perf"):\n'
+                  '                allowed = {"//msm-kernel:sun_perf_dist", "//msm-kernel:sun_perf_dtc_dist"}\n'
+                  '                label_list = [label for label in label_list if label in allowed]\n'
+                  '                if set(label_list) != allowed:\n'
+                  '                    raise RuntimeError("Missing expected 4K targets: " + repr(label_list))\n'
+                  '                logging.info("PA1Q 4K-only allowlist: %s", label_list)\n\n'
+              )
+              src = src.replace(anchor, insert + anchor, 1)
+              cleanup = "        finally:\n            if self.gki_headers:\n"
+              if src.count(cleanup) != 1:
+                  raise SystemExit(f"Unexpected header restoration logic: {p}")
+              src = src.replace(cleanup, "        finally:\n            if self.gki_headers and os.path.getsize(os.path.join(self.workspace, 'msm-kernel/files_gki_aarch64.txt')):\n", 1)
+              compile(src, str(p), "exec")
+              p.write_text(src)
+              print("Restricted sun/perf to 4K and guarded empty header pathspec:", name)
+          PY
+          git diff -- custom_defconfigs/custom.config kernel_platform/common/custom.config kernel_platform/msm-kernel/custom.config kernel_platform/build_with_bazel.py kernel_platform/msm-kernel/build_with_bazel.py > "$GITHUB_WORKSPACE/report/ci-corrections.diff"
+      - name: Compile unmodified 4K reference (report only)
+        shell: bash
+        env:
+          # Reconstructed from stock BYI3 module release, not independent source provenance.
+          CL_SYNC: '31998796'
+          BUILD_NUMBER: 'S931BXXU5BYI3'
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/vendor-src"
+          {
+            printf '%s\n' 'Build metadata reconstructed from original BYI3 module release; source provenance remains unconfirmed.'
+            printf 'CL_SYNC=%s\nBUILD_NUMBER=%s\n' "$CL_SYNC" "$BUILD_NUMBER"
+          } | tee "$GITHUB_WORKSPACE/report/build-metadata.txt"
+          bash -e ./build.sh 2>&1 | tee "$GITHUB_WORKSPACE/report/build-reference.log"
+          test -s out/msm-sun-sun-perf/dist/Image
+      - name: Verify unmodified reference against original fingerprints and record imports
+        shell: bash
+        env:
+          ABI_PHASE: 'reference'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee "$GITHUB_WORKSPACE/report/abi-${ABI_PHASE}.txt"
+          import hashlib, json, os, struct, sys
+          from pathlib import Path
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          dist = root / "vendor-src/out/msm-sun-sun-perf/dist"
+          phase = os.environ["ABI_PHASE"]
+          if phase not in ("reference", "candidate"):
+              raise SystemExit("Invalid ABI phase")
+          report = root / "report"
+          expected_release = "6.6.77-android15-8-31998796-abogkiS931BXXU5BYI3-4k SMP preempt mod_unload modversions aarch64"
+          # Digests of sorted name=CRC/typeid mappings, not private module binaries.
+          empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          expected = {
+            "max77775_charger": ("14f2f9d439e075506edbf9256a4aa424d22cdd8fac89328b2e58d309111033bc", empty, "f1c122147e6d27b9d207f378e6bef732855f8fd2f7938ec48e3b6184796fd5b7"),
+            "nu2111a_charger": ("4aa58e6a1ce072fab4793b767e0e41cbd9dd432b8d8794cee5b0d905308b010f", empty, "57bbc6b97f14fbb6a5fc042194f4334c5c6020984beef633781d4cca88434295"),
+            "sb_core": ("f6f179981acc38f5987c8899387f54fc096acc2d7d05d839215869e49c744074", "adc2f646203d688c3ca83d4cbc7e7a45718a490d9385e1901739c61aa1f769bd", "e3228639fafa825680fdebecdf89d07f61eb597a97a339929840483425e12aad"),
+            "sec_battery": ("48229fbbc441a56f1b15f82ad8e9f6cbf819ddcf68a0e0e9dc35b8d44de0f358", "d533610bcd9343d402c7006f806c6e2742aadf98f0d64e3a1afcc559c1497ece", "21a989a8345dfa29c2bea3fee85941180593d87f16420549f25c8bb006c51cc0"),
+            "sec_direct_charger": ("7fe952e1db17ee83fb909a049abb7aff322f988f17b4ea28d2d763a67e77f716", "358702a10a4aabed59ec39e3694617f682660631959baabc14886989a4150ff4", "23a8824ffbcddb1f287f9e3aaca62f4418a7f8a67e6c54d76af55cfe4db61a43")
+          }
+          def digest(d):
+              return hashlib.sha256("".join(f"{n}={d[n]:08x}\n" for n in sorted(d)).encode()).hexdigest()
+          def inspect(p):
+              b = p.read_bytes()
+              if b[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH",b,16)!=(1,183):
+                  raise ValueError("not ARM64 relocatable ELF")
+              off=struct.unpack_from("<Q",b,40)[0]
+              ent,num,si=struct.unpack_from("<HHH",b,58)
+              if ent!=64 or not 0<si<num or off+ent*num>len(b): raise ValueError("bad sections")
+              sh=[struct.unpack_from("<IIQQQQIIQQ",b,off+i*ent) for i in range(num)]
+              def data(i):
+                  o,l=sh[i][4:6]
+                  if o+l>len(b): raise ValueError("bad section data")
+                  return b[o:o+l]
+              def cstr(d,n): return d[n:d.index(b"\0",n)].decode()
+              sn={cstr(data(si),s[0]):i for i,s in enumerate(sh)}
+              mod=dict(x.decode().split("=",1) for x in data(sn[".modinfo"]).split(b"\0") if b"=" in x)
+              v=data(sn["__versions"]); imports={}; exports={}; cfi={}
+              if not v or len(v)%64: raise ValueError("bad version records")
+              for i in range(0,len(v),64):
+                  imports[cstr(v[i+8:i+64],0)]=struct.unpack_from("<Q",v,i)[0]
+              s=sh[sn[".symtab"]]; st=data(sn[".symtab"]); strings=data(s[6])
+              if s[9]!=24 or len(st)%24: raise ValueError("bad symbol table")
+              for i in range(0,len(st),24):
+                  n,info,other,idx,val,size=struct.unpack_from("<IBBHQQ",st,i)
+                  n=cstr(strings,n)
+                  if n.startswith("__crc_"):
+                      if idx==0xfff1: crc=val
+                      else:
+                          if idx>=num or not cstr(data(si),sh[idx][0]).startswith("__kcrctab"):
+                              raise ValueError("unknown CRC layout")
+                          crc=struct.unpack_from("<I",data(idx),val)[0]
+                      exports[n[6:]]=crc
+                  if n.startswith("__kcfi_typeid_") and idx==0xfff1: cfi[n[14:]]=val
+              return mod, tuple(digest(d) for d in (imports,exports,cfi)), ".BTF" in sn, b.endswith(b"~Module signature appended~\n"), all(n in b for n in (b"dele_icl_limit_ma\0", b"dele_icl_status\0")), imports
+          failed=False
+          for name, fingerprints in expected.items():
+              files=[p for p in dist.rglob("*.ko") if p.stem.replace("-","_")==name]
+              if len(files)!=1:
+                  print(f"{name}: BLOCKED - expected one dist module, found {len(files)}")
+                  failed=True; continue
+              try:
+                  mod,dig,btf,signed,backend,imports=inspect(files[0])
+                  checks={"name":mod.get("name")==name,"vermagic":mod.get("vermagic")==expected_release,"imports":dig[0]==fingerprints[0],"exports":dig[1]==fingerprints[1],"KCFI":dig[2]==fingerprints[2],"BTF":btf,"signature_presence":not signed}
+                  if name == "sec_battery":
+                      # Only public symbol names and version CRCs, never module binaries.
+                      mapping = report / f"sec_battery-{phase}-imports.json"
+                      mapping.write_text(json.dumps(imports, indent=2, sort_keys=True) + "\n")
+                      if phase == "reference":
+                          checks["unmodified_backend"] = not backend
+                      else:
+                          reference = json.loads((report / "sec_battery-reference-imports.json").read_text())
+                          checks["candidate_sysfs_names"] = backend
+                          checks["exact_reference_imports"] = imports == reference
+                          added = sorted(imports.keys() - reference.keys())
+                          removed = sorted(reference.keys() - imports.keys())
+                          changed = sorted(n for n in imports.keys() & reference.keys() if imports[n] != reference[n])
+                          lines = ["# Candidate versus verified reference import delta",
+                                   f"Reference={len(reference)} Candidate={len(imports)}",
+                                   f"Added={len(added)} Removed={len(removed)} ChangedCRC={len(changed)}"]
+                          lines += [f"ADDED {n} {imports[n]:08x}" for n in added]
+                          lines += [f"REMOVED {n} {reference[n]:08x}" for n in removed]
+                          lines += [f"CRC {n} {reference[n]:08x} -> {imports[n]:08x}" for n in changed]
+                          delta = "\n".join(lines) + "\n"
+                          (report / "sec_battery-import-delta.txt").write_text(delta)
+                          print(delta, end="")
+                  print(name, "PASS" if all(checks.values()) else "BLOCKED", checks)
+                  print("  actual vermagic:",mod.get("vermagic"))
+                  print("  actual fingerprints:",dig)
+                  failed |= not all(checks.values())
+              except Exception as e:
+                  print(name,"BLOCKED:",e); failed=True
+          outcome = "SCREEN BLOCKED" if failed else "SCREEN PASS"
+          message = f"{phase.upper()} {outcome} - NO FLASH"
+          print(message + "; OFFLINE ABI ONLY, NOT RUNTIME OR SAFETY CERTIFICATION")
+          (report / f"status-{phase}.txt").write_text(message + "\n")
+          (report / "status.txt").write_text(message + "\n")
+          sys.exit(int(failed))
+          PY
+      - name: Record reconstructed reference binary hashes (not stock rollback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/vendor-src/out/msm-sun-sun-perf/dist"
+          mapfile -t modules < <(find . -type f -name sec_battery.ko)
+          test "${#modules[@]}" -eq 1
+          sha256sum Image "${modules[0]}" > "$GITHUB_WORKSPACE/report/reconstructed-reference-sha256.txt"
+      - name: Apply reviewed-scope 5 V and 9 V TA candidate source (no PD/PPS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 /tmp/rx-icl-src/apply_driver_patch.py "$GITHUB_WORKSPACE/vendor-src/kernel_platform/msm-kernel/drivers/battery/common" --apply --diff "$GITHUB_WORKSPACE/report/driver-candidate.diff" | tee "$GITHUB_WORKSPACE/report/patch-status.txt"
+          test -s "$GITHUB_WORKSPACE/report/driver-candidate.diff"
+      - name: Compile patched 4K vendor source (report only)
+        shell: bash
+        env:
+          # Reconstructed from stock BYI3 module release, not independent source provenance.
+          CL_SYNC: '31998796'
+          BUILD_NUMBER: 'S931BXXU5BYI3'
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/vendor-src"
+          # Discard reference distribution outputs before candidate build; retain build cache.
+          rm -rf -- out/msm-sun-sun-perf/dist
+          {
+            printf '%s\n' 'Build metadata reconstructed from original BYI3 module release; source provenance remains unconfirmed.'
+            printf 'CL_SYNC=%s\nBUILD_NUMBER=%s\n' "$CL_SYNC" "$BUILD_NUMBER"
+          } | tee "$GITHUB_WORKSPACE/report/build-metadata.txt"
+          bash -e ./build.sh 2>&1 | tee "$GITHUB_WORKSPACE/report/build-candidate.log"
+          test -s out/msm-sun-sun-perf/dist/Image
+      - name: Compare candidate and verified reference; report exact import delta
+        shell: bash
+        env:
+          ABI_PHASE: 'candidate'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee "$GITHUB_WORKSPACE/report/abi-${ABI_PHASE}.txt"
+          import hashlib, json, os, struct, sys
+          from pathlib import Path
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          dist = root / "vendor-src/out/msm-sun-sun-perf/dist"
+          phase = os.environ["ABI_PHASE"]
+          if phase not in ("reference", "candidate"):
+              raise SystemExit("Invalid ABI phase")
+          report = root / "report"
+          expected_release = "6.6.77-android15-8-31998796-abogkiS931BXXU5BYI3-4k SMP preempt mod_unload modversions aarch64"
+          # Digests of sorted name=CRC/typeid mappings, not private module binaries.
+          empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          expected = {
+            "max77775_charger": ("14f2f9d439e075506edbf9256a4aa424d22cdd8fac89328b2e58d309111033bc", empty, "f1c122147e6d27b9d207f378e6bef732855f8fd2f7938ec48e3b6184796fd5b7"),
+            "nu2111a_charger": ("4aa58e6a1ce072fab4793b767e0e41cbd9dd432b8d8794cee5b0d905308b010f", empty, "57bbc6b97f14fbb6a5fc042194f4334c5c6020984beef633781d4cca88434295"),
+            "sb_core": ("f6f179981acc38f5987c8899387f54fc096acc2d7d05d839215869e49c744074", "adc2f646203d688c3ca83d4cbc7e7a45718a490d9385e1901739c61aa1f769bd", "e3228639fafa825680fdebecdf89d07f61eb597a97a339929840483425e12aad"),
+            "sec_battery": ("48229fbbc441a56f1b15f82ad8e9f6cbf819ddcf68a0e0e9dc35b8d44de0f358", "d533610bcd9343d402c7006f806c6e2742aadf98f0d64e3a1afcc559c1497ece", "21a989a8345dfa29c2bea3fee85941180593d87f16420549f25c8bb006c51cc0"),
+            "sec_direct_charger": ("7fe952e1db17ee83fb909a049abb7aff322f988f17b4ea28d2d763a67e77f716", "358702a10a4aabed59ec39e3694617f682660631959baabc14886989a4150ff4", "23a8824ffbcddb1f287f9e3aaca62f4418a7f8a67e6c54d76af55cfe4db61a43")
+          }
+          def digest(d):
+              return hashlib.sha256("".join(f"{n}={d[n]:08x}\n" for n in sorted(d)).encode()).hexdigest()
+          def inspect(p):
+              b = p.read_bytes()
+              if b[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH",b,16)!=(1,183):
+                  raise ValueError("not ARM64 relocatable ELF")
+              off=struct.unpack_from("<Q",b,40)[0]
+              ent,num,si=struct.unpack_from("<HHH",b,58)
+              if ent!=64 or not 0<si<num or off+ent*num>len(b): raise ValueError("bad sections")
+              sh=[struct.unpack_from("<IIQQQQIIQQ",b,off+i*ent) for i in range(num)]
+              def data(i):
+                  o,l=sh[i][4:6]
+                  if o+l>len(b): raise ValueError("bad section data")
+                  return b[o:o+l]
+              def cstr(d,n): return d[n:d.index(b"\0",n)].decode()
+              sn={cstr(data(si),s[0]):i for i,s in enumerate(sh)}
+              mod=dict(x.decode().split("=",1) for x in data(sn[".modinfo"]).split(b"\0") if b"=" in x)
+              v=data(sn["__versions"]); imports={}; exports={}; cfi={}
+              if not v or len(v)%64: raise ValueError("bad version records")
+              for i in range(0,len(v),64):
+                  imports[cstr(v[i+8:i+64],0)]=struct.unpack_from("<Q",v,i)[0]
+              s=sh[sn[".symtab"]]; st=data(sn[".symtab"]); strings=data(s[6])
+              if s[9]!=24 or len(st)%24: raise ValueError("bad symbol table")
+              for i in range(0,len(st),24):
+                  n,info,other,idx,val,size=struct.unpack_from("<IBBHQQ",st,i)
+                  n=cstr(strings,n)
+                  if n.startswith("__crc_"):
+                      if idx==0xfff1: crc=val
+                      else:
+                          if idx>=num or not cstr(data(si),sh[idx][0]).startswith("__kcrctab"):
+                              raise ValueError("unknown CRC layout")
+                          crc=struct.unpack_from("<I",data(idx),val)[0]
+                      exports[n[6:]]=crc
+                  if n.startswith("__kcfi_typeid_") and idx==0xfff1: cfi[n[14:]]=val
+              return mod, tuple(digest(d) for d in (imports,exports,cfi)), ".BTF" in sn, b.endswith(b"~Module signature appended~\n"), all(n in b for n in (b"dele_icl_limit_ma\0", b"dele_icl_status\0")), imports
+          failed=False
+          for name, fingerprints in expected.items():
+              files=[p for p in dist.rglob("*.ko") if p.stem.replace("-","_")==name]
+              if len(files)!=1:
+                  print(f"{name}: BLOCKED - expected one dist module, found {len(files)}")
+                  failed=True; continue
+              try:
+                  mod,dig,btf,signed,backend,imports=inspect(files[0])
+                  checks={"name":mod.get("name")==name,"vermagic":mod.get("vermagic")==expected_release,"imports":dig[0]==fingerprints[0],"exports":dig[1]==fingerprints[1],"KCFI":dig[2]==fingerprints[2],"BTF":btf,"signature_presence":not signed}
+                  if name == "sec_battery":
+                      # Only public symbol names and version CRCs, never module binaries.
+                      mapping = report / f"sec_battery-{phase}-imports.json"
+                      mapping.write_text(json.dumps(imports, indent=2, sort_keys=True) + "\n")
+                      if phase == "reference":
+                          checks["unmodified_backend"] = not backend
+                      else:
+                          reference = json.loads((report / "sec_battery-reference-imports.json").read_text())
+                          checks["candidate_sysfs_names"] = backend
+                          checks["exact_reference_imports"] = imports == reference
+                          added = sorted(imports.keys() - reference.keys())
+                          removed = sorted(reference.keys() - imports.keys())
+                          changed = sorted(n for n in imports.keys() & reference.keys() if imports[n] != reference[n])
+                          lines = ["# Candidate versus verified reference import delta",
+                                   f"Reference={len(reference)} Candidate={len(imports)}",
+                                   f"Added={len(added)} Removed={len(removed)} ChangedCRC={len(changed)}"]
+                          lines += [f"ADDED {n} {imports[n]:08x}" for n in added]
+                          lines += [f"REMOVED {n} {reference[n]:08x}" for n in removed]
+                          lines += [f"CRC {n} {reference[n]:08x} -> {imports[n]:08x}" for n in changed]
+                          delta = "\n".join(lines) + "\n"
+                          (report / "sec_battery-import-delta.txt").write_text(delta)
+                          print(delta, end="")
+                  print(name, "PASS" if all(checks.values()) else "BLOCKED", checks)
+                  print("  actual vermagic:",mod.get("vermagic"))
+                  print("  actual fingerprints:",dig)
+                  failed |= not all(checks.values())
+              except Exception as e:
+                  print(name,"BLOCKED:",e); failed=True
+          outcome = "SCREEN BLOCKED" if failed else "SCREEN PASS"
+          message = f"{phase.upper()} {outcome} - NO FLASH"
+          print(message + "; OFFLINE ABI ONLY, NOT RUNTIME OR SAFETY CERTIFICATION")
+          (report / f"status-{phase}.txt").write_text(message + "\n")
+          (report / "status.txt").write_text(message + "\n")
+          sys.exit(int(failed))
+          PY
+      - name: Stage offline ABI-screened candidate binaries (not an installer)
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          grep -Fx 'REFERENCE SCREEN PASS - NO FLASH' report/status-reference.txt
+          grep -Fx 'CANDIDATE SCREEN PASS - NO FLASH' report/status-candidate.txt
+          grep -Fx 'Reference=147 Candidate=147' report/sec_battery-import-delta.txt
+          grep -Fx 'Added=0 Removed=0 ChangedCRC=0' report/sec_battery-import-delta.txt
+          DIST="$GITHUB_WORKSPACE/vendor-src/out/msm-sun-sun-perf/dist"
+          mapfile -t modules < <(find "$DIST" -type f -name sec_battery.ko)
+          test "${#modules[@]}" -eq 1
+          test -s "$DIST/Image"
+          test -s "${modules[0]}"
+          PKG="$GITHUB_WORKSPACE/candidate-offline"
+          mkdir -p "$PKG/binaries" "$PKG/reports"
+          install -m 0644 "$DIST/Image" "$PKG/binaries/Image"
+          install -m 0644 "${modules[0]}" "$PKG/binaries/sec_battery.ko"
+          cp report/abi-reference.txt report/abi-candidate.txt report/sec_battery-import-delta.txt report/sec_battery-reference-imports.json report/sec_battery-candidate-imports.json report/source-commit.txt report/build-metadata.txt report/reconstructed-reference-sha256.txt report/driver-candidate.diff report/ci-corrections.diff report/parser-tests.txt report/policy-tests.txt report/vote-mock-tests.txt "$PKG/reports/"
+          printf '%s\n' \
+            'DELE RX B06.0 ICL ABI 4 | SM-S931B / PA1Q / BYI3 / ARM64 4K' \
+            'OFFLINE ABI CANDIDATE ONLY — DO NOT FLASH OR LOAD THESE BINARIES.' \
+            'Image is a raw reconstructed build output, not a boot image.' \
+            'sec_battery.ko is an unsigned candidate; no module-signing or AVB bypass.' \
+            'Only five charging modules were ABI-screened; full kernel/vendor compatibility is not established.' \
+            'Source mirror firmware provenance remains unconfirmed.' \
+            'No runtime, charging safety, PD/PPS or rollback validation.' \
+            'Scope: reviewed 5 V / 9 V TA ICL ceiling only. No installer or automatic device writes.' \
+            'Require independently verified stock firmware source, original partition backups and module loading/signing review before a flash package.' \
+            > "$PKG/READ_ME_DO_NOT_FLASH.txt"
+          printf 'candidate_workflow_commit=%s\nsource_revision=%s\nvalidated_base_commit=%s\n' "$GITHUB_SHA" "$SOURCE_REV" '3715d1c0b36db2254eda1ed51056bf381b4c4f16' > "$PKG/BUILD_ID.txt"
+          (
+            cd "$PKG"
+            find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+      - name: Preserve candidate archive only after successful offline ABI screen
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DELE-RX-B06.0-ABI4-OFFLINE-CANDIDATE-NO-FLASH
+          path: candidate-offline/
+          retention-days: 14
+          if-no-files-found: error
+      - name: Preserve build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s25-b06-abi4-candidate-package-diagnostics
+          path: report/
+          retention-days: 7
+          if-no-files-found: warn
