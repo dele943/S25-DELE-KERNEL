@@ -1,4 +1,4 @@
-name: DELE RX B06.0 ICL ABI 3 import diagnostics (report only)
+name: DELE RX B06.0 ICL ABI 4 parser fix (report only)
 on:
   push:
     branches: [dele/b06-icl-abi3-ci]
@@ -43,6 +43,9 @@ jobs:
           mkdir -p /tmp/rx-icl-src
           unzip -q charge-icl-abi2/source.zip -d /tmp/rx-icl-src
           cd /tmp/rx-icl-src
+          python3 "$GITHUB_WORKSPACE/charge-icl-abi2/abi4_fix_parser.py" /tmp/rx-icl-src | tee "$GITHUB_WORKSPACE/report/abi4-overlay.txt"
+          cc -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all -I /tmp/rx-icl-src "$GITHUB_WORKSPACE/charge-icl-abi2/test_parse_cap.c" -o /tmp/rx-parser
+          /tmp/rx-parser | tee "$GITHUB_WORKSPACE/report/parser-tests.txt"
           cc -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all test_policy.c -o /tmp/rx-policy
           /tmp/rx-policy | tee "$GITHUB_WORKSPACE/report/policy-tests.txt"
           cc -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all test_vote_mock.c -o /tmp/rx-vote
@@ -378,7 +381,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: s25-b06-icl-abi3-import-diagnostics
+          name: s25-b06-icl-abi4-parser-diagnostics
           path: report/
           retention-days: 7
           if-no-files-found: warn
