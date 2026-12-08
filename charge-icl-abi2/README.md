@@ -1,0 +1,2 @@
+# ICL ABI 2 candidate
+Public-source test branch, 5 V/9 V TA only. Source archive hash 559614491bede4ded632656d7773da04e3bbfe542bd1948f6a1cbdd4997c1579. No private APK signing material, phone dumps, flashable modules, or deployment steps. The build reproduces the pinned reference and checks strict original ABI fingerprints, with sysfs names required on the modified module. Source provenance and device safety are not certified by any successful CI result. Never load these experimental modules on a phone.
